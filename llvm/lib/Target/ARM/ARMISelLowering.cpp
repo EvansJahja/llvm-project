@@ -1633,6 +1633,15 @@ ARMTargetLowering::ARMTargetLowering(const TargetMachine &TM_,
       Align(1ULL << Subtarget->getPreferBranchLogAlignment()));
 
   setMinFunctionAlignment(Subtarget->isThumb() ? Align(2) : Align(4));
+
+  setLoadExtAction(ISD::ZEXTLOAD,  MVT::i32,  MVT::i8, Custom);
+  setLoadExtAction(ISD::SEXTLOAD,  MVT::i32,  MVT::i8, Custom);
+
+  setOperationAction(ISD::STORE, MVT::i8, Custom);
+  setTruncStoreAction(MVT::i16, MVT::i8, Custom);
+  setTruncStoreAction(MVT::i32, MVT::i8, Custom);
+
+
 }
 
 bool ARMTargetLowering::useSoftFloat() const {
@@ -10212,6 +10221,51 @@ static SDValue LowerPredicateLoad(SDValue Op, SelectionDAG &DAG) {
   return DAG.getMergeValues({Pred, Load.getValue(1)}, dl);
 }
 
+SDValue ARMTargetLowering::LowerEXTLOAD(SDValue Op,
+                                       SelectionDAG &DAG) const {
+    auto *LD = cast<LoadSDNode>(Op);
+
+    if (LD->getMemoryVT() != MVT::i8)
+      return SDValue();
+
+    SDLoc dl(Op);
+
+    // result type (i32)
+    EVT VT = LD->getValueType(0);
+
+    SDValue BasePtr = LD->getBasePtr();
+    SDValue Chain = LD->getChain();
+
+    SDValue WideLoad =
+      DAG.getLoad(
+          MVT::i32,               // Load 32-bit
+          dl,
+          Chain,
+          BasePtr,
+          MachinePointerInfo(),   // IMPORTANT: do NOT reuse old memop
+          Align(LD->getAlign()),               // assume aligned (or use MinAlign)
+          LD->getMemOperand()->getFlags());
+
+
+    SDValue Mask = DAG.getConstant(0xFF, dl, MVT::i32);
+    SDValue Val  = DAG.getNode(ISD::AND, dl, MVT::i32,
+                            WideLoad, Mask);
+    
+    if (LD->getExtensionType() == ISD::SEXTLOAD) {
+        SDValue Shl = DAG.getNode(
+            ISD::SHL, dl, MVT::i32,
+            Val, DAG.getConstant(24, dl, MVT::i32));
+
+        SDValue Sar = DAG.getNode(
+            ISD::SRA, dl, MVT::i32,
+            Shl, DAG.getConstant(24, dl, MVT::i32));
+
+        Val = Sar;
+    }
+
+    return DAG.getMergeValues({Val, Chain}, dl);
+}
+
 void ARMTargetLowering::LowerLOAD(SDNode *N, SmallVectorImpl<SDValue> &Results,
                                   SelectionDAG &DAG) const {
   LoadSDNode *LD = cast<LoadSDNode>(N);
@@ -10301,6 +10355,41 @@ static SDValue LowerSTORE(SDValue Op, SelectionDAG &DAG,
   }
 
   return SDValue();
+}
+
+static SDValue Loweri8STORE(SDValue Op, SelectionDAG &DAG, 
+                            const ARMSubtarget *Subtarget) {
+
+  auto *ST = cast<StoreSDNode>(Op);
+  SDLoc dl(Op);
+
+  SDValue Chain = ST->getChain();
+  SDValue Val   = ST->getValue();      // i32
+  SDValue Ptr   = ST->getBasePtr();
+
+  // 1) Mask value to 8 bits
+  SDValue Mask = DAG.getConstant(0xFF, dl, Val.getValueType());
+  SDValue Masked = DAG.getNode(ISD::AND, dl, Val.getValueType(), Val, Mask);
+
+  // 2) Load 32-bit word (aligned version later)
+  SDValue Load =
+      DAG.getLoad(MVT::i32, dl, Chain, Ptr,
+                  ST->getPointerInfo(), ST->getAlign());
+
+  // 3) Merge byte (example: overwrite lowest byte)
+  SDValue ClearMask =
+      DAG.getConstant(0xFFFFFF00u, dl, MVT::i32);
+  SDValue Cleared =
+      DAG.getNode(ISD::AND, dl, MVT::i32, Load, ClearMask);
+
+  SDValue Merged =
+      DAG.getNode(ISD::OR, dl, MVT::i32, Cleared, Masked);
+
+  // 4) Store back full word
+  return DAG.getStore(
+      Chain, dl, Merged, Ptr,
+      ST->getPointerInfo(), ST->getAlign());
+
 }
 
 static bool isZeroVector(SDValue N) {
@@ -10712,10 +10801,23 @@ SDValue ARMTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   case ISD::UADDSAT:
   case ISD::USUBSAT:
     return LowerADDSUBSAT(Op, DAG, Subtarget);
-  case ISD::LOAD:
+  case ISD::LOAD: {
+    auto *LD = cast<LoadSDNode>(Op);
+    if (LD->getExtensionType() == ISD::SEXTLOAD ||
+        LD->getExtensionType() == ISD::ZEXTLOAD) {
+          return LowerEXTLOAD(Op, DAG);
+        }
     return LowerPredicateLoad(Op, DAG);
-  case ISD::STORE:
+  case ISD::STORE: {
+      auto *ST = cast<StoreSDNode>(Op.getNode());
+
+    EVT MemVT = ST->getMemoryVT();
+
+    if (MemVT == MVT::i8) {
+      return Loweri8STORE(Op, DAG, Subtarget);
+    }
     return LowerSTORE(Op, DAG, Subtarget);
+  }
   case ISD::MLOAD:
     return LowerMLOAD(Op, DAG);
   case ISD::VECREDUCE_MUL:
