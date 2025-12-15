@@ -1442,6 +1442,12 @@ ARMTargetLowering::ARMTargetLowering(const TargetMachine &TM_,
   setMinFunctionAlignment(Subtarget->isThumb() ? Align(2) : Align(4));
 
   IsStrictFPEnabled = true;
+  setLoadExtAction(ISD::EXTLOAD,  MVT::i32, MVT::i8, Custom);
+  setLoadExtAction(ISD::ZEXTLOAD,  MVT::i32,  MVT::i8, Custom);
+  setLoadExtAction(ISD::SEXTLOAD,  MVT::i32,  MVT::i8, Custom);
+
+  setOperationAction(ISD::LOAD, MVT::i8, Custom);
+  setTruncStoreAction(MVT::i32, MVT::i8, Custom); // Otherwise we hit the default truncating store
 }
 
 bool ARMTargetLowering::useSoftFloat() const {
@@ -9955,6 +9961,69 @@ static SDValue LowerPredicateLoad(SDValue Op, SelectionDAG &DAG) {
   return DAG.getMergeValues({Pred, Load.getValue(1)}, dl);
 }
 
+SDValue ARMTargetLowering::Loweri8LOAD(SDValue Op, SelectionDAG &DAG) const {
+    auto *LD = cast<LoadSDNode>(Op);
+    SDLoc dl(Op);
+
+    // This lowering only applies to memory accesses of size 1 byte (MVT::i8)
+    if (LD->getMemoryVT() != MVT::i8) 
+        return SDValue();
+
+    SDValue Chain = LD->getChain();
+    SDValue BasePtr = LD->getBasePtr();
+
+    // The i8 load must be widened to a 32-bit load via software emulation (bit-fiddling).
+    // This is required because LDRB is illegal, and strict-align would split an 
+    // unaligned LDR, leading to infinite recursion.
+
+    // 1. Calculate Aligned Address: BasePtr & ~3. This ensures the hardware only sees
+    // a 4-byte aligned load address, satisfying the +strict-align requirement.
+    SDValue AddressMask = DAG.getConstant(~3U, dl, MVT::i32);
+    SDValue AlignedAddr = DAG.getNode(ISD::AND, dl, MVT::i32, BasePtr, AddressMask);
+
+    // 2. Perform the 32-bit Load from the aligned address.
+    // CRITICAL: We use MachinePointerInfo() (unknown memory) and explicitly specify
+    // Align(4). This prevents the strict-align legalization from trying to expand
+    // this load (which would create smaller loads and cause infinite recursion).
+    // Using the simple getLoad overload avoids carrying over any problematic flags
+    // or metadata from the original i8 load.
+    SDValue WideLoad = DAG.getLoad(MVT::i32, dl, Chain, AlignedAddr,
+                                   MachinePointerInfo(), Align(4));
+    SDValue WideVal = WideLoad.getValue(0);
+    SDValue NewChain = WideLoad.getValue(1);
+
+    // 4. Calculate the Shift Amount: (BasePtr & 3) * 8. This determines how much
+    // we need to shift the word to get the target byte into the least significant position.
+    // Note: (x * 8) == (x << 3)
+    SDValue PtrLSB = DAG.getNode(ISD::AND, dl, MVT::i32, BasePtr, DAG.getConstant(3, dl, MVT::i32));
+    SDValue ShiftAmt = DAG.getNode(ISD::SHL, dl, MVT::i32, PtrLSB, DAG.getConstant(3, dl, MVT::i32));
+
+    // 5. Shift the word and extract the byte (Zero-Extended logic)
+    SDValue ShiftedVal = DAG.getNode(ISD::SRL, dl, MVT::i32, WideVal, ShiftAmt);
+    SDValue FinalVal = DAG.getNode(ISD::AND, dl, MVT::i32, ShiftedVal, DAG.getConstant(0xFF, dl, MVT::i32));
+
+
+    // 6. Handle Sign-Extension if required (SEXTLOAD)
+    if (LD->getExtensionType() == ISD::SEXTLOAD) {
+        // If the original load was SEXT, we need to sign-extend the i8 value 
+        // that is now in the lower 8 bits of FinalVal.
+        SDValue SEXTShift = DAG.getConstant(24, dl, MVT::i32);
+        SDValue Shl = DAG.getNode(ISD::SHL, dl, MVT::i32, FinalVal, SEXTShift);
+        FinalVal = DAG.getNode(ISD::SRA, dl, MVT::i32, Shl, SEXTShift);
+    }
+
+    // 7. Return the i32 result.
+    // Since we only handle extending loads (EXTLOAD/ZEXTLOAD/SEXTLOAD from i8 to i32),
+    // the result type is always i32. NON_EXTLOAD of i8 should not reach here because
+    // we don't set setOperationAction(ISD::LOAD, MVT::i8, Custom) - type legalization
+    // will convert i8 loads to extending loads before we see them.
+    assert(LD->getExtensionType() != ISD::NON_EXTLOAD && 
+           "NON_EXTLOAD i8 should not reach custom lowering - check setOperationAction");
+
+    // Return the resulting value and the new chain
+    return DAG.getMergeValues({FinalVal, NewChain}, dl);
+}
+
 void ARMTargetLowering::LowerLOAD(SDNode *N, SmallVectorImpl<SDValue> &Results,
                                   SelectionDAG &DAG) const {
   LoadSDNode *LD = cast<LoadSDNode>(N);
@@ -10051,6 +10120,53 @@ SDValue ARMTargetLowering::LowerSTORE(SDValue Op, SelectionDAG &DAG,
     return LowerAEABIUnalignedStore(Op, DAG);
   }
   return SDValue();
+}
+
+static SDValue Loweri8STORE(SDValue Op, SelectionDAG &DAG,   
+                            const ARMSubtarget *Subtarget) {  
+  auto *ST = cast<StoreSDNode>(Op);  
+  SDLoc dl(Op);  
+  
+  SDValue Chain = ST->getChain();  
+  SDValue Val = ST->getValue();      // i32  
+  SDValue Ptr = ST->getBasePtr();  
+  
+  // 1) Mask value to 8 bits  
+  SDValue Mask8 = DAG.getConstant(0xFF, dl, MVT::i32);  
+  SDValue MaskedVal = DAG.getNode(ISD::AND, dl, MVT::i32, Val, Mask8);  
+  
+  // 2) Calculate byte offset (0-3) and shift amount  
+  SDValue ByteOffset = DAG.getNode(ISD::AND, dl, MVT::i32, Ptr,  
+                                   DAG.getConstant(3, dl, MVT::i32));  
+  SDValue ShiftAmt = DAG.getNode(ISD::SHL, dl, MVT::i32, ByteOffset,  
+                                 DAG.getConstant(3, dl, MVT::i32));  
+  
+  // 3) Align pointer to 4-byte boundary  
+  SDValue AlignedPtr = DAG.getNode(ISD::AND, dl, MVT::i32, Ptr,  
+                                   DAG.getConstant(~3U, dl, MVT::i32));  
+  
+  // 4) Load 32-bit word from aligned address. Use a fresh MachinePointerInfo
+  // and a 4-byte alignment so the legalizer does not try to re-split this
+  // access back into byte-sized accesses (which caused an infinite loop).
+  SDValue Load = DAG.getLoad(MVT::i32, dl, Chain, AlignedPtr,
+                             MachinePointerInfo(), Align(4));
+  
+  // 5) Shift masked value to correct position  
+  SDValue ShiftedVal = DAG.getNode(ISD::SHL, dl, MVT::i32, MaskedVal, ShiftAmt);  
+  
+  // 6) Create mask to clear target byte  
+  SDValue ByteMask = DAG.getNode(ISD::SHL, dl, MVT::i32, Mask8, ShiftAmt);  
+  SDValue ClearMask = DAG.getNOT(dl, ByteMask, MVT::i32);  
+  
+  // 7) Clear target byte and OR in new value  
+  SDValue Cleared = DAG.getNode(ISD::AND, dl, MVT::i32,   
+                                Load.getValue(0), ClearMask);  
+  SDValue Merged = DAG.getNode(ISD::OR, dl, MVT::i32, Cleared, ShiftedVal);  
+  
+  // 8) Store back using load's chain. Use a fresh MachinePointerInfo and
+  // a 4-byte alignment for the same reason as above.
+  return DAG.getStore(Load.getValue(1), dl, Merged, AlignedPtr,
+                      MachinePointerInfo(), Align(4));
 }
 
 static bool isZeroVector(SDValue N) {
@@ -10592,6 +10708,8 @@ SDValue ARMTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   case ISD::LOAD: {
     auto *LD = cast<LoadSDNode>(Op);
     EVT MemVT = LD->getMemoryVT();
+    if (LD->getMemoryVT() == MVT::i8) 
+        return Loweri8LOAD(Op, DAG);
     if (Subtarget->hasMVEIntegerOps() &&
         (MemVT == MVT::v2i1 || MemVT == MVT::v4i1 || MemVT == MVT::v8i1 ||
          MemVT == MVT::v16i1))
@@ -10602,8 +10720,14 @@ SDValue ARMTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
       return DAG.getMergeValues({Pair.first, Pair.second}, SDLoc(Pair.first));
     return SDValue();
   }
-  case ISD::STORE:
+  case ISD::STORE: {
+    auto *LD = cast<StoreSDNode>(Op);
+    EVT MemVT = LD->getMemoryVT();
+    if (MemVT == MVT::i8) {
+      return Loweri8STORE(Op, DAG, Subtarget);
+    }
     return LowerSTORE(Op, DAG, Subtarget);
+  }
   case ISD::MLOAD:
     return LowerMLOAD(Op, DAG);
   case ISD::VECREDUCE_MUL:
