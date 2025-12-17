@@ -1634,12 +1634,17 @@ ARMTargetLowering::ARMTargetLowering(const TargetMachine &TM_,
 
   setMinFunctionAlignment(Subtarget->isThumb() ? Align(2) : Align(4));
 
+  setLoadExtAction(ISD::EXTLOAD,  MVT::i32, MVT::i8, Custom);
   setLoadExtAction(ISD::ZEXTLOAD,  MVT::i32,  MVT::i8, Custom);
   setLoadExtAction(ISD::SEXTLOAD,  MVT::i32,  MVT::i8, Custom);
-
-  setOperationAction(ISD::STORE, MVT::i8, Custom);
-  setTruncStoreAction(MVT::i16, MVT::i8, Custom);
-  setTruncStoreAction(MVT::i32, MVT::i8, Custom);
+  // NOTE: Do NOT set setOperationAction(ISD::LOAD, MVT::i8, Custom) here!
+  // i8 is not a legal type on ARM. Type legalization will promote i8 loads to
+  // extending loads (ZEXTLOAD/SEXTLOAD i8 -> i32), which we handle above.
+  // Setting Custom for LOAD i8 conflicts with type legalization and causes
+  // infinite loops.
+  // setOperationAction(ISD::STORE, MVT::i8, Expand);
+  // setTruncStoreAction(MVT::i16, MVT::i8, Custom);
+  // setTruncStoreAction(MVT::i32, MVT::i8, Custom);
 
 
 }
@@ -10221,49 +10226,67 @@ static SDValue LowerPredicateLoad(SDValue Op, SelectionDAG &DAG) {
   return DAG.getMergeValues({Pred, Load.getValue(1)}, dl);
 }
 
-SDValue ARMTargetLowering::LowerEXTLOAD(SDValue Op,
-                                       SelectionDAG &DAG) const {
+SDValue ARMTargetLowering::LowerLOAD(SDValue Op, SelectionDAG &DAG) const {
     auto *LD = cast<LoadSDNode>(Op);
-
-    if (LD->getMemoryVT() != MVT::i8)
-      return SDValue();
-
     SDLoc dl(Op);
 
-    // result type (i32)
-    EVT VT = LD->getValueType(0);
+    // This lowering only applies to memory accesses of size 1 byte (MVT::i8)
+    if (LD->getMemoryVT() != MVT::i8) 
+        return SDValue();
 
-    SDValue BasePtr = LD->getBasePtr();
     SDValue Chain = LD->getChain();
+    SDValue BasePtr = LD->getBasePtr();
 
-    SDValue WideLoad =
-      DAG.getLoad(
-          MVT::i32,               // Load 32-bit
-          dl,
-          Chain,
-          BasePtr,
-          MachinePointerInfo(),   // IMPORTANT: do NOT reuse old memop
-          Align(LD->getAlign()),               // assume aligned (or use MinAlign)
-          LD->getMemOperand()->getFlags());
+    // The i8 load must be widened to a 32-bit load via software emulation (bit-fiddling).
+    // This is required because LDRB is illegal, and strict-align would split an 
+    // unaligned LDR, leading to infinite recursion.
+
+    // 1. Calculate Aligned Address: BasePtr & ~3. This ensures the hardware only sees
+    // a 4-byte aligned load address, satisfying the +strict-align requirement.
+    SDValue AddressMask = DAG.getConstant(~3U, dl, MVT::i32);
+    SDValue AlignedAddr = DAG.getNode(ISD::AND, dl, MVT::i32, BasePtr, AddressMask);
+
+    // 2. Perform the 32-bit Load from the aligned address.
+    // CRITICAL: We use MachinePointerInfo() (unknown memory) and explicitly specify
+    // Align(4). This prevents the strict-align legalization from trying to expand
+    // this load (which would create smaller loads and cause infinite recursion).
+    // Using the simple getLoad overload avoids carrying over any problematic flags
+    // or metadata from the original i8 load.
+    SDValue WideLoad = DAG.getLoad(MVT::i32, dl, Chain, AlignedAddr,
+                                   MachinePointerInfo(), Align(4));
+    SDValue WideVal = WideLoad.getValue(0);
+    SDValue NewChain = WideLoad.getValue(1);
+
+    // 4. Calculate the Shift Amount: (BasePtr & 3) * 8. This determines how much
+    // we need to shift the word to get the target byte into the least significant position.
+    // Note: (x * 8) == (x << 3)
+    SDValue PtrLSB = DAG.getNode(ISD::AND, dl, MVT::i32, BasePtr, DAG.getConstant(3, dl, MVT::i32));
+    SDValue ShiftAmt = DAG.getNode(ISD::SHL, dl, MVT::i32, PtrLSB, DAG.getConstant(3, dl, MVT::i32));
+
+    // 5. Shift the word and extract the byte (Zero-Extended logic)
+    SDValue ShiftedVal = DAG.getNode(ISD::SRL, dl, MVT::i32, WideVal, ShiftAmt);
+    SDValue FinalVal = DAG.getNode(ISD::AND, dl, MVT::i32, ShiftedVal, DAG.getConstant(0xFF, dl, MVT::i32));
 
 
-    SDValue Mask = DAG.getConstant(0xFF, dl, MVT::i32);
-    SDValue Val  = DAG.getNode(ISD::AND, dl, MVT::i32,
-                            WideLoad, Mask);
-    
+    // 6. Handle Sign-Extension if required (SEXTLOAD)
     if (LD->getExtensionType() == ISD::SEXTLOAD) {
-        SDValue Shl = DAG.getNode(
-            ISD::SHL, dl, MVT::i32,
-            Val, DAG.getConstant(24, dl, MVT::i32));
-
-        SDValue Sar = DAG.getNode(
-            ISD::SRA, dl, MVT::i32,
-            Shl, DAG.getConstant(24, dl, MVT::i32));
-
-        Val = Sar;
+        // If the original load was SEXT, we need to sign-extend the i8 value 
+        // that is now in the lower 8 bits of FinalVal.
+        SDValue SEXTShift = DAG.getConstant(24, dl, MVT::i32);
+        SDValue Shl = DAG.getNode(ISD::SHL, dl, MVT::i32, FinalVal, SEXTShift);
+        FinalVal = DAG.getNode(ISD::SRA, dl, MVT::i32, Shl, SEXTShift);
     }
 
-    return DAG.getMergeValues({Val, Chain}, dl);
+    // 7. Return the i32 result.
+    // Since we only handle extending loads (EXTLOAD/ZEXTLOAD/SEXTLOAD from i8 to i32),
+    // the result type is always i32. NON_EXTLOAD of i8 should not reach here because
+    // we don't set setOperationAction(ISD::LOAD, MVT::i8, Custom) - type legalization
+    // will convert i8 loads to extending loads before we see them.
+    assert(LD->getExtensionType() != ISD::NON_EXTLOAD && 
+           "NON_EXTLOAD i8 should not reach custom lowering - check setOperationAction");
+
+    // Return the resulting value and the new chain
+    return DAG.getMergeValues({FinalVal, NewChain}, dl);
 }
 
 void ARMTargetLowering::LowerLOAD(SDNode *N, SmallVectorImpl<SDValue> &Results,
@@ -10801,13 +10824,8 @@ SDValue ARMTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   case ISD::UADDSAT:
   case ISD::USUBSAT:
     return LowerADDSUBSAT(Op, DAG, Subtarget);
-  case ISD::LOAD: {
-    auto *LD = cast<LoadSDNode>(Op);
-    if (LD->getExtensionType() == ISD::SEXTLOAD ||
-        LD->getExtensionType() == ISD::ZEXTLOAD) {
-          return LowerEXTLOAD(Op, DAG);
-        }
-    return LowerPredicateLoad(Op, DAG);
+  case ISD::LOAD:
+    return LowerLOAD(Op, DAG);
   case ISD::STORE: {
       auto *ST = cast<StoreSDNode>(Op.getNode());
 

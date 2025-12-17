@@ -971,6 +971,9 @@ class VectorType;
         TargetLowering::CallLoweringInfo &CLI, CCState &CCInfo,
         SmallVectorImpl<CCValAssign> &ArgLocs, const bool isIndirect) const;
 
+    SDValue LowerLOAD(SDValue Op,
+                       SelectionDAG &DAG) const;
+
     bool CanLowerReturn(CallingConv::ID CallConv,
                         MachineFunction &MF, bool isVarArg,
                         const SmallVectorImpl<ISD::OutputArg> &Outs,
