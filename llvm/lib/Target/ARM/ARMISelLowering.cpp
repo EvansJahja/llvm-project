@@ -1637,16 +1637,9 @@ ARMTargetLowering::ARMTargetLowering(const TargetMachine &TM_,
   setLoadExtAction(ISD::EXTLOAD,  MVT::i32, MVT::i8, Custom);
   setLoadExtAction(ISD::ZEXTLOAD,  MVT::i32,  MVT::i8, Custom);
   setLoadExtAction(ISD::SEXTLOAD,  MVT::i32,  MVT::i8, Custom);
-  // NOTE: Do NOT set setOperationAction(ISD::LOAD, MVT::i8, Custom) here!
-  // i8 is not a legal type on ARM. Type legalization will promote i8 loads to
-  // extending loads (ZEXTLOAD/SEXTLOAD i8 -> i32), which we handle above.
-  // Setting Custom for LOAD i8 conflicts with type legalization and causes
-  // infinite loops.
-  // setOperationAction(ISD::STORE, MVT::i8, Expand);
-  // setTruncStoreAction(MVT::i16, MVT::i8, Custom);
-  // setTruncStoreAction(MVT::i32, MVT::i8, Custom);
 
-
+  setOperationAction(ISD::LOAD, MVT::i8, Custom);
+  setTruncStoreAction(MVT::i32, MVT::i8, Custom); // Otherwise we hit the default truncating store
 }
 
 bool ARMTargetLowering::useSoftFloat() const {
@@ -10380,39 +10373,51 @@ static SDValue LowerSTORE(SDValue Op, SelectionDAG &DAG,
   return SDValue();
 }
 
-static SDValue Loweri8STORE(SDValue Op, SelectionDAG &DAG, 
-                            const ARMSubtarget *Subtarget) {
-
-  auto *ST = cast<StoreSDNode>(Op);
-  SDLoc dl(Op);
-
-  SDValue Chain = ST->getChain();
-  SDValue Val   = ST->getValue();      // i32
-  SDValue Ptr   = ST->getBasePtr();
-
-  // 1) Mask value to 8 bits
-  SDValue Mask = DAG.getConstant(0xFF, dl, Val.getValueType());
-  SDValue Masked = DAG.getNode(ISD::AND, dl, Val.getValueType(), Val, Mask);
-
-  // 2) Load 32-bit word (aligned version later)
-  SDValue Load =
-      DAG.getLoad(MVT::i32, dl, Chain, Ptr,
-                  ST->getPointerInfo(), ST->getAlign());
-
-  // 3) Merge byte (example: overwrite lowest byte)
-  SDValue ClearMask =
-      DAG.getConstant(0xFFFFFF00u, dl, MVT::i32);
-  SDValue Cleared =
-      DAG.getNode(ISD::AND, dl, MVT::i32, Load, ClearMask);
-
-  SDValue Merged =
-      DAG.getNode(ISD::OR, dl, MVT::i32, Cleared, Masked);
-
-  // 4) Store back full word
-  return DAG.getStore(
-      Chain, dl, Merged, Ptr,
-      ST->getPointerInfo(), ST->getAlign());
-
+static SDValue Loweri8STORE(SDValue Op, SelectionDAG &DAG,   
+                            const ARMSubtarget *Subtarget) {  
+  auto *ST = cast<StoreSDNode>(Op);  
+  SDLoc dl(Op);  
+  
+  SDValue Chain = ST->getChain();  
+  SDValue Val = ST->getValue();      // i32  
+  SDValue Ptr = ST->getBasePtr();  
+  
+  // 1) Mask value to 8 bits  
+  SDValue Mask8 = DAG.getConstant(0xFF, dl, MVT::i32);  
+  SDValue MaskedVal = DAG.getNode(ISD::AND, dl, MVT::i32, Val, Mask8);  
+  
+  // 2) Calculate byte offset (0-3) and shift amount  
+  SDValue ByteOffset = DAG.getNode(ISD::AND, dl, MVT::i32, Ptr,  
+                                   DAG.getConstant(3, dl, MVT::i32));  
+  SDValue ShiftAmt = DAG.getNode(ISD::SHL, dl, MVT::i32, ByteOffset,  
+                                 DAG.getConstant(3, dl, MVT::i32));  
+  
+  // 3) Align pointer to 4-byte boundary  
+  SDValue AlignedPtr = DAG.getNode(ISD::AND, dl, MVT::i32, Ptr,  
+                                   DAG.getConstant(~3U, dl, MVT::i32));  
+  
+  // 4) Load 32-bit word from aligned address. Use a fresh MachinePointerInfo
+  // and a 4-byte alignment so the legalizer does not try to re-split this
+  // access back into byte-sized accesses (which caused an infinite loop).
+  SDValue Load = DAG.getLoad(MVT::i32, dl, Chain, AlignedPtr,
+                             MachinePointerInfo(), Align(4));
+  
+  // 5) Shift masked value to correct position  
+  SDValue ShiftedVal = DAG.getNode(ISD::SHL, dl, MVT::i32, MaskedVal, ShiftAmt);  
+  
+  // 6) Create mask to clear target byte  
+  SDValue ByteMask = DAG.getNode(ISD::SHL, dl, MVT::i32, Mask8, ShiftAmt);  
+  SDValue ClearMask = DAG.getNOT(dl, ByteMask, MVT::i32);  
+  
+  // 7) Clear target byte and OR in new value  
+  SDValue Cleared = DAG.getNode(ISD::AND, dl, MVT::i32,   
+                                Load.getValue(0), ClearMask);  
+  SDValue Merged = DAG.getNode(ISD::OR, dl, MVT::i32, Cleared, ShiftedVal);  
+  
+  // 8) Store back using load's chain. Use a fresh MachinePointerInfo and
+  // a 4-byte alignment for the same reason as above.
+  return DAG.getStore(Load.getValue(1), dl, Merged, AlignedPtr,
+                      MachinePointerInfo(), Align(4));
 }
 
 static bool isZeroVector(SDValue N) {
